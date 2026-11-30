@@ -1,0 +1,37 @@
+#cloud-config
+hostname: ${hostname}
+preserve_hostname: false
+timezone: ${timezone}
+%{ if swap_size != null ~}
+swap:
+  filename: /swap.img
+  size: ${swap_size}
+  maxsize: ${swap_size}
+%{ endif ~}
+%{ if reboot_window != null ~}
+# unattended-upgrades (on by default on Ubuntu) installs security updates
+# daily; this timer reboots in the weekly window, only if an update needs it
+write_files:
+  - path: /etc/systemd/system/reboot-if-required.service
+    content: |
+      [Unit]
+      Description=Reboot if an update requires it
+      ConditionPathExists=/var/run/reboot-required
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/systemctl reboot
+  - path: /etc/systemd/system/reboot-if-required.timer
+    content: |
+      [Unit]
+      Description=Weekly reboot window for updates
+
+      [Timer]
+      OnCalendar=${reboot_window} ${timezone}
+
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable --now reboot-if-required.timer
+%{ endif ~}

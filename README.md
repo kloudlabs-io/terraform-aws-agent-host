@@ -1,47 +1,89 @@
-# terraform-aws-module-template
+# terraform-aws-agent-host
 
-Template for KloudLabs Terraform modules for AWS.
-It holds a placeholder module and the tooling every module repository shares.
+Terraform module for an always-on EC2 host for coding agents, such as Claude Code, with no inbound network access.
+Reach it over an overlay network such as Tailscale, or with SSM Session Manager.
 
-## Start a new module
+## What it sets up
 
-1. Create the repository from this template, named `terraform-aws-<name>` (the Terraform Registry convention)
-   - Repositories and their `main` rulesets are managed in `kloudlabs-infra` (`stacks/github`)
-2. Replace the placeholder in `main.tf`, `variables.tf` and `outputs.tf`
-3. Update `examples/complete` and the tests in `tests/`
-4. Rewrite this README down to the generated section: what the module sets up, and a usage example pinned to a release
-5. Run `pre-commit install`, then `pre-commit run --all-files`
-6. Merge, then tag the first release (`v1.0.0`)
+| Resource       | Setting                                                                             |
+| -------------- | ----------------------------------------------------------------------------------- |
+| VPC            | The host's own, with one public subnet in one Availability Zone and no NAT gateway  |
+| Security group | No inbound rules; the VPC's default security group has its rules stripped           |
+| IAM role       | `AmazonSSMManagedInstanceCore` and `CloudWatchAgentServerPolicy`, plus extras       |
+| EC2 instance   | IMDSv2 required, no key pair, termination protection, Ubuntu 26.04 arm64 by default |
+| Root volume    | Encrypted gp3, tagged `Backup = daily`                                              |
+| cloud-init     | Hostname, timezone, swap file and a weekly reboot window                            |
+| Memory alarm   | CloudWatch agent `mem_used_percent` above 90% for 15 minutes                        |
 
-## What's included
+The AMI is read from an SSM parameter when the host is created.
+Neither a newer AMI nor a cloud-init change ever replaces the host: both are in `ignore_changes`.
 
-| Path                       | Purpose                                                                     |
-| -------------------------- | --------------------------------------------------------------------------- |
-| `.pre-commit-config.yaml`  | Formatting, validation, TFLint, terraform-docs, Trivy, gitleaks and linters |
-| `.github/workflows/ci.yml` | Calls the shared `terraform-module.yml` workflow in `kloudlabs-io/.github`  |
-| `.github/renovate.json5`   | Extends `kloudlabs-io/renovate-config`; also updates pre-commit hooks       |
-| `.terraform-docs.yml`      | Generates the Requirements, Inputs and Outputs sections below               |
-| `.tflint.hcl`              | All Terraform rules, plus the AWS ruleset                                   |
-| `.trivyignore.yaml`        | Accepted Trivy findings, each with a reason                                 |
-| `tests/`                   | `terraform test` files with a mocked AWS provider; no credentials needed    |
-| `examples/complete/`       | A configuration that sets every input                                       |
+The reboot window is a systemd timer that reboots only if `/var/run/reboot-required` exists.
+`unattended-upgrades`, which is on by default on Ubuntu, installs the security updates.
 
-CI runs the same pre-commit hooks as your local checkout, then `terraform test` and a Conventional Commits check on the PR title.
-The required status check is `ci / checks`.
+## Account-level pieces
+
+A second host in the same account must not create account-wide resources again, so the module creates none.
+Use [`terraform-aws-account-baseline`](https://github.com/kloudlabs-io/terraform-aws-account-baseline) for:
+
+- **Daily snapshots:** `enable_daily_snapshots` snapshots volumes tagged `Backup = daily`, which this module's root volume carries by default (`backup_tags`)
+- **Patch compliance scan:** `enable_patch_scan` scans instances tagged `PatchScan = daily`, which this module's instance carries by default (`patch_scan_tags`)
+- **Alerts topic:** `create_alerts_topic` creates a topic CloudWatch can publish to; pass its `alerts_topic_arn` output as `alarm_topic_arn`
+- **Compute Optimizer:** enrolled by default; it uses the CloudWatch agent's memory metric for instance-type recommendations
+
+## Host configuration
+
+The module only does what cloud-init does at first boot.
+Users, SSH, the CloudWatch agent, an overlay network and tools are installed separately, for example with a setup script run over SSM.
+The memory alarm needs the CloudWatch agent publishing `mem_used_percent` with the `InstanceId` dimension.
 
 ## Usage
 
 ```hcl
-module "this" {
-  source = "github.com/kloudlabs-io/terraform-aws-<name>?ref=v1.0.0"
+module "baseline" {
+  source = "github.com/kloudlabs-io/terraform-aws-account-baseline?ref=v1.2.0"
 
-  name = "example"
+  name          = "example-fleet"
+  budget_limit  = 300
+  budget_emails = ["aws-alerts@example.com"]
+
+  create_alerts_topic    = true
+  alerts_emails          = ["aws-alerts@example.com"]
+  enable_daily_snapshots = true
+  enable_patch_scan      = true
+}
+
+module "host" {
+  source = "github.com/kloudlabs-io/terraform-aws-agent-host?ref=v1.0.0"
+
+  name              = "example"
+  instance_type     = "r8g.xlarge"
+  root_volume_size  = 200
+  availability_zone = "eu-central-1a"
+  timezone          = "Europe/Berlin"
+  alarm_topic_arn   = module.baseline.alerts_topic_arn
 }
 ```
+
+Pin `ref` to a release tag.
+See [`examples/complete`](examples/complete) for every input.
+
+Give each host in an account its own `name` and `vpc_cidr`.
+Set `availability_zone` explicitly for an existing host: the default is the Region's first available zone, which can change.
+
+## Known accepted findings
+
+Trivy reports findings that this module accepts by design; see [`.trivyignore.yaml`](.trivyignore.yaml):
+
+- `AWS-0104`: unrestricted egress; agents reach package registries, APIs and Git hosts
+- `AWS-0164`: the subnet gives public IPv4 addresses, for outbound traffic without a NAT gateway
+- `AWS-0178`: no VPC flow logs; nothing is allowed in
 
 ## Development
 
 Hooks need Terraform, TFLint, terraform-docs, Trivy, gitleaks and Node.js installed locally; the other hooks install themselves.
+
+Tests in `tests/` run against a mocked AWS provider, so they need no credentials.
 
 ```shell
 pre-commit install
@@ -71,21 +113,63 @@ No modules.
 
 | Name | Type |
 | ---- | ---- |
-| [aws_caller_identity.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
-| [aws_region.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
+| [aws_cloudwatch_metric_alarm.memory](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/cloudwatch_metric_alarm) | resource |
+| [aws_default_security_group.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/default_security_group) | resource |
+| [aws_iam_instance_profile.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_instance_profile) | resource |
+| [aws_iam_role.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
+| [aws_iam_role_policy_attachment.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy_attachment) | resource |
+| [aws_instance.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/instance) | resource |
+| [aws_internet_gateway.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/internet_gateway) | resource |
+| [aws_route_table.public](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route_table) | resource |
+| [aws_route_table_association.public](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route_table_association) | resource |
+| [aws_security_group.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
+| [aws_subnet.public](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/subnet) | resource |
+| [aws_vpc.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc) | resource |
+| [aws_availability_zones.available](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/availability_zones) | data source |
+| [aws_iam_policy_document.ec2_assume](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/iam_policy_document) | data source |
+| [aws_partition.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
+| [aws_ssm_parameter.ami](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ssm_parameter) | data source |
 
 ## Inputs
 
 | Name | Description | Type | Default | Required |
 | ---- | ----------- | ---- | ------- | :------: |
-| name | Name of this instance of the module. Prefixes the names of the resources it creates. | `string` | n/a | yes |
+| instance\_type | EC2 instance type. Match its architecture to the AMI (the default AMI is arm64, for Graviton types). | `string` | n/a | yes |
+| name | Host name. Also names the VPC, security group, IAM role and instance profile, and prefixes the other resources' names. | `string` | n/a | yes |
+| additional\_iam\_policy\_arns | Extra IAM policies for the host's role, on top of `AmazonSSMManagedInstanceCore` and `CloudWatchAgentServerPolicy`. | `list(string)` | `[]` | no |
+| alarm\_topic\_arn | SNS topic for alarm and OK notifications, such as the `alerts_topic_arn` output of terraform-aws-account-baseline. Null for none. | `string` | `null` | no |
+| ami\_ssm\_parameter | SSM parameter that holds the AMI ID. The AMI is read at creation only: later AMI releases never replace the host. | `string` | `"/aws/service/canonical/ubuntu/server/26.04/stable/current/arm64/hvm/ebs-gp3/ami-id"` | no |
+| availability\_zone | Availability Zone of the subnet and host. Defaults to the Region's first available zone, which can differ between accounts: set it explicitly for existing hosts. | `string` | `null` | no |
+| backup\_tags | Tags on the root volume that opt it in to snapshots, such as the daily snapshots of terraform-aws-account-baseline. Empty for none. | `map(string)` | ```{ "Backup": "daily" }``` | no |
+| detailed\_monitoring | Turn on EC2 detailed (1-minute) monitoring, which is charged. | `bool` | `false` | no |
+| display\_name | Name used in descriptions, such as the security group's and the memory alarm's. Defaults to `name` in title case. | `string` | `null` | no |
+| enable\_memory\_alarm | Create a CloudWatch alarm on the CloudWatch agent's `mem_used_percent` metric. The agent must run on the host. | `bool` | `true` | no |
+| imds\_hop\_limit | IMDSv2 response hop limit. 2 lets containers on the host reach IMDS; 1 doesn't. | `number` | `2` | no |
+| memory\_alarm\_threshold | Memory use, in percent, that the alarm fires above for 15 minutes. | `number` | `90` | no |
+| patch\_scan\_tags | Tags on the instance that opt it in to a patch compliance scan, such as the one in terraform-aws-account-baseline. Empty for none. | `map(string)` | ```{ "PatchScan": "daily" }``` | no |
+| reboot\_window | systemd OnCalendar expression, without a timezone, for the weekly window in which the host reboots if an update needs it. Null for no automatic reboots. | `string` | `"Sun *-*-* 04:00:00"` | no |
+| root\_volume\_size | Size of the encrypted gp3 root volume, in GiB. | `number` | `50` | no |
+| swap\_size | Size of the swap file, in cloud-init's format (for example `8G`). Null for no swap. | `string` | `"8G"` | no |
+| tags | Tags for every resource the module creates, on top of the provider's default tags. | `map(string)` | `{}` | no |
+| termination\_protection | Protect the instance against termination through the API. | `bool` | `true` | no |
+| timezone | Host timezone (tz database name). The reboot window is in this timezone. | `string` | `"Etc/UTC"` | no |
+| vpc\_cidr | CIDR block of the host's own VPC. The public subnet takes its lower half. | `string` | `"10.0.0.0/24"` | no |
 
 ## Outputs
 
 | Name | Description |
 | ---- | ----------- |
-| account\_id | ID of the AWS account the module is applied in. |
-| name\_prefix | Prefix for the names of the resources this module creates. |
+| availability\_zone | Availability Zone of the host. |
+| instance\_id | ID of the EC2 instance; use it to start an SSM session. |
+| memory\_alarm\_arn | ARN of the memory alarm. Null unless `enable_memory_alarm` is true. |
+| private\_ip | Private IPv4 address. |
+| public\_ip | Public IPv4 address, used for outbound traffic only; nothing is allowed in. |
+| role\_arn | ARN of the host's IAM role. |
+| role\_name | Name of the host's IAM role, for attaching more policies outside the module. |
+| security\_group\_id | ID of the host's security group, which has no inbound rules. |
+| subnet\_id | ID of the host's public subnet. |
+| user\_data | The rendered cloud-init configuration. Changes only apply to new hosts. |
+| vpc\_id | ID of the host's VPC. |
 <!-- END_TF_DOCS -->
 
 ## License

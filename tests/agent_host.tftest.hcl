@@ -118,6 +118,11 @@ run "defaults" {
   }
 
   assert {
+    condition     = !strcontains(output.user_data, "cloudwatch")
+    error_message = "cloud-init shouldn't install the CloudWatch agent by default."
+  }
+
+  assert {
     condition = (
       aws_cloudwatch_metric_alarm.memory[0].alarm_name == "voyager-memory-high" &&
       aws_cloudwatch_metric_alarm.memory[0].alarm_description == "Voyager memory above 90% for 15 minutes" &&
@@ -214,6 +219,110 @@ run "no_swap_no_reboots_no_alarm" {
     condition     = length(aws_cloudwatch_metric_alarm.memory) == 0 && output.memory_alarm_arn == null
     error_message = "enable_memory_alarm = false should skip the alarm."
   }
+}
+
+run "cloudwatch_agent_installed" {
+  command = plan
+
+  variables {
+    install_cloudwatch_agent = true
+  }
+
+  assert {
+    condition     = can(yamldecode(output.user_data))
+    error_message = "The rendered cloud-init should be valid YAML."
+  }
+
+  assert {
+    condition = (
+      contains(yamldecode(output.user_data).runcmd, "/usr/local/sbin/install-cloudwatch-agent") &&
+      contains(yamldecode(output.user_data).runcmd, "systemctl enable --now reboot-if-required.timer")
+    )
+    error_message = "cloud-init should run the agent installer as well as enable the reboot timer."
+  }
+
+  assert {
+    condition = alltrue([
+      for f in yamldecode(output.user_data).write_files : strcontains(f.content, "VALIDSIG") && strcontains(f.content, "937616F3450B7D806CBD9725D58167303B789C72")
+      if f.path == "/usr/local/sbin/install-cloudwatch-agent"
+    ])
+    error_message = "The installer should check the package signature against AWS's pinned key."
+  }
+
+  assert {
+    condition = (
+      jsondecode(one([for f in yamldecode(output.user_data).write_files : f.content if f.path == "/usr/local/etc/cloudwatch-agent.json"])).metrics.append_dimensions.InstanceId == "$${aws:InstanceId}" &&
+      jsondecode(one([for f in yamldecode(output.user_data).write_files : f.content if f.path == "/usr/local/etc/cloudwatch-agent.json"])).metrics.metrics_collected.mem.measurement == ["mem_used_percent"]
+    )
+    error_message = "The agent config should publish mem_used_percent with the InstanceId dimension the alarm uses."
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy_attachment.this) == 2 && length(aws_cloudwatch_metric_alarm.memory) == 1
+    error_message = "Installing the agent should keep the policy and the alarm."
+  }
+}
+
+run "cloudwatch_agent_installed_without_reboots" {
+  command = plan
+
+  variables {
+    install_cloudwatch_agent = true
+    reboot_window            = null
+  }
+
+  assert {
+    condition = (
+      yamldecode(output.user_data).runcmd == ["/usr/local/sbin/install-cloudwatch-agent"] &&
+      [for f in yamldecode(output.user_data).write_files : f.path] == ["/usr/local/etc/cloudwatch-agent.json", "/usr/local/sbin/install-cloudwatch-agent"]
+    )
+    error_message = "Without a reboot window, cloud-init should only write and run the agent installer."
+  }
+}
+
+run "cloudwatch_agent_off" {
+  command = plan
+
+  variables {
+    enable_cloudwatch_agent    = false
+    enable_memory_alarm        = false
+    additional_iam_policy_arns = ["arn:aws:iam::111111111111:policy/extra"]
+  }
+
+  assert {
+    condition = toset(keys(aws_iam_role_policy_attachment.this)) == toset([
+      "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+      "arn:aws:iam::111111111111:policy/extra",
+    ])
+    error_message = "enable_cloudwatch_agent = false should leave SSM and the extra policies only."
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.memory) == 0
+    error_message = "There should be no memory alarm."
+  }
+}
+
+run "rejects_memory_alarm_without_agent" {
+  command = plan
+
+  variables {
+    enable_cloudwatch_agent = false
+  }
+
+  expect_failures = [aws_instance.this]
+}
+
+run "rejects_install_without_agent" {
+  command = plan
+
+  variables {
+    enable_cloudwatch_agent  = false
+    install_cloudwatch_agent = true
+    enable_memory_alarm      = false
+  }
+
+  expect_failures = [aws_instance.this]
 }
 
 run "rejects_invalid_name" {

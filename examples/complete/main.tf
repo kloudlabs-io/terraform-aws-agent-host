@@ -44,6 +44,9 @@ module "host" {
   detailed_monitoring        = false
   imds_hop_limit             = 2
 
+  enable_cloudwatch_agent  = true
+  install_cloudwatch_agent = true
+
   enable_memory_alarm    = true
   memory_alarm_threshold = 90
   alarm_topic_arn        = module.baseline.alerts_topic_arn

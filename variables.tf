@@ -72,9 +72,21 @@ variable "reboot_window" {
 }
 
 variable "additional_iam_policy_arns" {
-  description = "Extra IAM policies for the host's role, on top of `AmazonSSMManagedInstanceCore` and `CloudWatchAgentServerPolicy`."
+  description = "Extra IAM policies for the host's role, on top of `AmazonSSMManagedInstanceCore` and, with `enable_cloudwatch_agent`, `CloudWatchAgentServerPolicy`."
   type        = list(string)
   default     = []
+}
+
+variable "enable_cloudwatch_agent" {
+  description = "Attach `CloudWatchAgentServerPolicy` to the host's role, so a CloudWatch agent on the host can publish metrics. False leaves the role with SSM only; then there's no memory metric, so `enable_memory_alarm` must be false too, and Compute Optimizer has no memory data."
+  type        = bool
+  default     = true
+}
+
+variable "install_cloudwatch_agent" {
+  description = "Install the CloudWatch agent from cloud-init at first boot (Ubuntu, arm64 or amd64), with its package signature checked, publishing memory, swap and root disk use. Needs `enable_cloudwatch_agent`. False leaves installing it to you."
+  type        = bool
+  default     = false
 }
 
 variable "backup_tags" {

@@ -1,3 +1,20 @@
 # Accepted Trivy findings, each with the reason it's accepted. Any other
 # finding fails pre-commit and CI.
-misconfigurations: []
+#
+# No `paths`: the hook scans each directory on its own, so from
+# examples/complete the module's files are reached through the module call
+# and a path filter wouldn't match.
+misconfigurations:
+  - id: AWS-0104
+    statement: "Accepted: unrestricted egress; agents reach package registries, APIs and Git hosts"
+  - id: AWS-0164
+    statement: "Accepted: the subnet gives public IPv4 addresses, for outbound traffic without a NAT gateway"
+  - id: AWS-0178
+    statement: "Accepted: no VPC flow logs; nothing is allowed in"
+
+  # From terraform-aws-account-baseline, which examples/complete calls;
+  # accepted there for the same reasons
+  - id: AWS-0089
+    statement: "Accepted in terraform-aws-account-baseline: no S3 access logging on the CloudTrail bucket"
+  - id: AWS-0162
+    statement: "Accepted in terraform-aws-account-baseline: CloudTrail isn't delivered to CloudWatch Logs"

@@ -11,7 +11,11 @@ swap:
 %{ if reboot_window != null ~}
 # unattended-upgrades (on by default on Ubuntu) installs security updates
 # daily; this timer reboots in the weekly window, only if an update needs it
+%{ endif ~}
+%{ if reboot_window != null || install_cloudwatch_agent ~}
 write_files:
+%{ endif ~}
+%{ if reboot_window != null ~}
   - path: /etc/systemd/system/reboot-if-required.service
     content: |
       [Unit]
@@ -31,7 +35,51 @@ write_files:
 
       [Install]
       WantedBy=timers.target
+%{ endif ~}
+%{ if install_cloudwatch_agent ~}
+  - path: /usr/local/etc/cloudwatch-agent.json
+    permissions: "0644"
+    content: ${jsonencode(cloudwatch_agent_config)}
+  - path: /usr/local/sbin/install-cloudwatch-agent
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Installs the CloudWatch agent and starts it with
+      # /usr/local/etc/cloudwatch-agent.json. The package must carry a valid
+      # signature from AWS's CloudWatch agent key, pinned by fingerprint.
+      set -eu
+
+      # Fingerprint of AWS's signing key, as published in the agent docs
+      KEY_FPR=937616F3450B7D806CBD9725D58167303B789C72 # gitleaks:allow
+      BASE=https://amazoncloudwatch-agent.s3.amazonaws.com
+      ARCH=$(dpkg --print-architecture)
+
+      TMP=$(mktemp -d)
+      trap 'rm -rf "$TMP"' EXIT
+      curl -fsSL --retry 5 "$BASE/assets/amazon-cloudwatch-agent.gpg" -o "$TMP/key.asc"
+      curl -fsSL --retry 5 "$BASE/ubuntu/$ARCH/latest/amazon-cloudwatch-agent.deb" -o "$TMP/agent.deb"
+      curl -fsSL --retry 5 "$BASE/ubuntu/$ARCH/latest/amazon-cloudwatch-agent.deb.sig" -o "$TMP/agent.deb.sig"
+
+      export GNUPGHOME="$TMP/gnupg"
+      install -d -m 0700 "$GNUPGHOME"
+      gpg --batch --quiet --import "$TMP/key.asc"
+      if ! gpg --batch --status-fd 1 --verify "$TMP/agent.deb.sig" "$TMP/agent.deb" 2>/dev/null |
+        grep -q "^\[GNUPG:\] VALIDSIG .* $KEY_FPR\$"; then
+        echo "CloudWatch agent package isn't signed by $KEY_FPR; not installing" >&2
+        exit 1
+      fi
+
+      dpkg -i -E "$TMP/agent.deb"
+      /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+        -a fetch-config -m ec2 -s -c file:/usr/local/etc/cloudwatch-agent.json
+%{ endif ~}
+%{ if reboot_window != null || install_cloudwatch_agent ~}
 runcmd:
+%{ endif ~}
+%{ if reboot_window != null ~}
   - systemctl daemon-reload
   - systemctl enable --now reboot-if-required.timer
+%{ endif ~}
+%{ if install_cloudwatch_agent ~}
+  - /usr/local/sbin/install-cloudwatch-agent
 %{ endif ~}
